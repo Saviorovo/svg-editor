@@ -2,24 +2,127 @@
 
 ## Part 1：VSCode 插件实践
 
-人员 A 负责 SVG 文件标记。打开示例工作区后，Explorer 中的 SVG 文件右侧显示方括号标记 `[]`，文件名和文件内容保持原样。Badge 与人员 B 的 Outline 共用扩展入口。
+### 1. 扩展方法：声明 → 注册 → 回调
 
-### 设计模式与扩展机制
+VSCode 扩展的模型不是"在 VSCode 里跑一段程序"，而是**向宿主注册提供者，由宿主在需要时回调**：
 
-**注册与调用。** `package.json` 声明 `onStartupFinished`，使扩展能在打开 SVG 编辑器之前提供标记。VS Code 调用 `activate(context)`，扩展用 `registerFileDecorationProvider` 注册 Badge，并在同一个入口注册 Outline。两个注册返回的注销对象都放入 `context.subscriptions`，由宿主管理其生命周期。
+| 环节 | 位置 | 内容 |
+|---|---|---|
+| 声明 | `package.json` | `main` 指向 `./out/extension.js`；`activationEvents` 声明激活时机；`engines.vscode` 限定 API 版本 |
+| 注册 | `src/extension.ts` 的 `activate(context)` | `registerDocumentSymbolProvider(selector, provider)`（分工 B）与 `registerFileDecorationProvider(...)`（分工 A）；返回的 `Disposable` 全部放进 `context.subscriptions` |
+| 回调 | Extension Host 进程 | 打开/编辑文档时调用 `provideDocumentSymbols`；渲染 Explorer 条目时调用 `provideFileDecoration` |
 
-**职责划分。** Explorer 渲染条目时，VS Code 将 URI 和取消令牌传给 `provideFileDecoration`。插件先检查 URI 是否以 `.svg` 结尾，再用 `workspace.fs.stat` 确认条目是文件，满足条件时返回 `FileDecoration('[]', 'SVG file')`。VS Code 把装饰数据附加到现有条目上并负责渲染。装饰只作用于当前文件，父目录不会继承。
+三个直接后果，决定了代码的写法：
 
-**Decorator（装饰器）。** 经典装饰器与被包装组件实现同一接口，装饰器持有组件并在委托调用时附加行为。这里同样在保留原有文件标签的基础上增加显示信息。具体组合由宿主完成，宿主持有 provider 并请求装饰数据，再把标签和 Badge 一起渲染。
+1. **控制反转**：`SvgOutlineProvider` 从不主动执行，只实现 `DocumentSymbolProvider` 接口，何时调用、调用几次由 VSCode 决定。
+2. **生命周期交给订阅**：注册返回 `Disposable`，放进 `subscriptions` 后由宿主在停用时自动注销，`deactivate()` 可以留空。
+3. **刷新不用自己监听**：文档变化时宿主会重新调用 `provideDocumentSymbols`，不需要注册 `onDidChangeTextDocument`；代价是 provider 必须无状态——每次调用都用 `document.getText()` 重新解析。
 
-**Adapter（适配器）。** `FileDecorationProvider` 是 VS Code 要求的目标接口。`SvgFileDecorationProvider` 接收宿主的 URI，把后缀和文件类型检查的结果转换为宿主能消费的 `FileDecoration`。经典对象适配器通常还会持有一个接口不同的既有对象并转发调用。本实现直接调用 VS Code 的文件系统 API，在 provider 内完成判断和转换。
+激活事件声明为 `onStartupFinished`（让 Explorer 标记在打开编辑器前生效）、`onLanguage:xml`、`onLanguage:svg`、`workspaceContains:**/*.svg`。这里有一个取舍：`onLanguage:xml` 会让扩展在任意 XML 文件上被激活，而大纲只通过 `DocumentSelector` 匹配 SVG（`{ language: 'xml', scheme: 'file', pattern: '**/*.svg' }` 等三条），不会在 `.xml` 上产出符号——属于轻微过度激活，换来"单独打开一个散装 `.svg` 也能工作"。若去掉它只留 `workspaceContains`，单个外部 SVG 就打不开大纲。
 
-### 与智能体协作的经验
+### 2. 设计模式（分工 B：SVG 大纲）
 
-- 核对注册方式时，对照 VS Code 的 API，把任务初稿里的 `contributes` 注册设想落实为 `activate()` 中的 API 注册，并检查了打开 SVG 前就能看到标记的场景。
-- 审查文件筛选逻辑时，看出只判断后缀会把 `folder.svg` 目录一起标记。因此补上文件类型判断，使用两个 SVG、一个文本文件和一个同后缀目录做对照，并用扩展宿主测试核对文件内容前后的字节。
-- 联合验收时，在同一个开发宿主先检查 Explorer，再打开 `demo.svg`，点击 Outline 的 `rect#start`，确认定位到源码第 4 行。[Badge 截图](../vscode-extension/screenshots/svg-badge.png) · [同屏截图](../vscode-extension/screenshots/badge-and-outline.png) · [启动与测试步骤](../vscode-extension/README.md)
+#### 2.1 适配器模式：OutlineNode → DocumentSymbol
 
+`SvgOutlineParser` 产出的是自定义的 `OutlineNode` 树（`name / tagName / id / range / selectionRange / children`），宿主需要的是 `vscode.DocumentSymbol`。`SvgOutlineProvider.toSymbol()` 做一对一转换：
+
+```
+SvgOutlineParser ──► OutlineNode[]（纯数据，不依赖 vscode）
+                        │
+              SvgOutlineProvider.toSymbol()   ← 适配层
+                        ▼
+              vscode.DocumentSymbol[]（宿主契约）
+```
+
+自建 `OutlineNode` 而不直接用 `DocumentSymbol` 有两个原因：解析器能脱离 `vscode` 模块在普通 Node 里跑（见 2.3）；"范围"只存纯数字 `OutlineRange`，位置语义可独立单测，不必拉起扩展宿主。
+
+#### 2.2 组合模式：符号树与递归转换
+
+大纲本身就是 Composite：`DocumentSymbol.children` 递推嵌套，叶子与容器统一处理。`toSymbol()` 对每个节点递归映射 `children`，`kind` 按有无子节点取 `SymbolKind.Namespace`（容器，如 `svg`/`g`）或 `SymbolKind.Object`（叶子，如 `rect`/`text`）。树的构建在解析器里用**显式栈**完成：`opentagstart` 建节点并挂到栈顶、压栈；`closetag` 弹栈并回填 `range` 终点。一趟事件流等价于一次深度优先遍历，节点顺序即源码顺序。
+
+#### 2.3 分层：纯核心 + 薄适配
+
+`src/outline/` 三个文件是刻意分层的：
+
+| 文件 | 依赖 | 职责 |
+|---|---|---|
+| `OutlineNode.ts` | 无 | 纯数据结构 |
+| `SvgOutlineParser.ts` | `saxes` | 文本 → 树 + 位置；不感知 VSCode |
+| `SvgOutlineProvider.ts` | `vscode` | 实现 `DocumentSymbolProvider`，把 `OutlineNode` 转成 `DocumentSymbol` |
+
+这样 4 个验收场景的测试能在普通 Node 里 `node --test` 秒级跑完；必须依赖扩展宿主的验证只剩"编辑后宿主是否重新回调"这一条，由集成测试和手工 F5 覆盖。**这是为缩短反馈回路做的设计决策，不是代码洁癖。**
+
+#### 2.4 与分工 A 的 Decorator / Adapter 辨析
+
+分工 A 的文件标记（`FileDecorationProvider`）在语义上像 Decorator（保留原文件名并叠加 `[]`），在机制上是 Adapter（把 URI/`FileStat` 转成宿主可消费的 `FileDecoration`，组合由 VSCode 完成）。详见 `doc/README.md`「文件装饰与设计模式」。
+
+### 3. Explorer 文件标记的设计与验收
+
+#### 3.1 注册与调用
+
+扩展在 `package.json` 中声明 `onStartupFinished`，让用户只浏览工作区时也能看到标记。VS Code 激活扩展后，`src/extension.ts` 的 `activate(context)` 调用 `vscode.window.registerFileDecorationProvider`，注册 `SvgFileDecorationProvider`，并将注销对象交给 `context.subscriptions` 管理。Badge 和 Outline 共用这个入口。
+
+Explorer 渲染条目时，宿主向 `provideFileDecoration` 传入 URI 和取消令牌。Provider 先做不区分大小写的 `.svg` 后缀判断，再用 `workspace.fs.stat` 检查文件类型。请求取消、读取状态失败或条目不是文件时，返回 `undefined`。符合条件的文件返回带 `[]` 标记的 `FileDecoration`，并将 `propagate` 设为 `false`，避免标记传到父目录。VS Code 负责把装饰渲染到已有标签上，文件名和文件内容保持原样。[Badge 源码](../vscode-extension/src/badge/SvgFileDecorationProvider.ts)
+
+#### 3.2 Decorator 与 Adapter
+
+| 模式 | 与文件标记的关系 |
+| --- | --- |
+| Decorator（装饰器） | 经典装饰器实现与组件相同的接口，持有组件并在委托调用时附加行为。文件标记保留原有标签并附加显示信息，体现了装饰的目的。具体的组合由 VS Code 完成，宿主向 provider 请求装饰数据，然后渲染标签与标记。 |
+| Adapter（适配器） | 经典对象适配器把目标接口上的调用转换后委托给一个接口不同的对象。在这里，`FileDecorationProvider` 是宿主定义的目标接口。`SvgFileDecorationProvider` 通过公开的文件系统 API 获取类型，把 URI 和类型检查的结果转换成宿主识别的 `FileDecoration`。 |
+
+#### 3.3 验收与智能体协作
+
+- 查阅 VS Code API 后，把任务初稿中的清单注册设想落实为 `activate()` 中的 API 注册。实际打开示例工作区，在打开任何 SVG 编辑器之前就能看到标记。
+- 仅凭后缀判断会把 `folder.svg` 目录也标出来，因此加入文件类型检查。扩展宿主测试确认 `demo.svg` 和 `shapes.svg` 返回 `[]`，`notes.txt`、`folder.svg` 目录和缺失文件均无装饰。测试还核对了 SVG 内容在调用前后的字节，以及请求取消后的返回值。[扩展宿主测试](../vscode-extension/src/test/extensionHost.ts) · [Badge 截图](../vscode-extension/screenshots/svg-badge.png)
+- 联合验收时，在同一扩展宿主中打开 `demo.svg`，两个 SVG 文件的标记仍然可见。点击 Outline 的 `rect#start`，编辑器定位到第 4 行。[同屏截图](../vscode-extension/screenshots/badge-and-outline.png) · [安装、启动和测试步骤](../vscode-extension/README.md)
+
+### 4. 关键设计决策与取舍（分工 B）
+
+| 决策 | 选择 | 放弃的方案与原因 |
+|---|---|---|
+| 解析方式 | `saxes` 流式事件 + 栈建树 | DOM 无位置 API；Phase 1 的 `SvgReader` 目标是"可无损存回"，会过滤未知元素、自动补 id、不记位置（详见 `vscode-extension/README.md` 复用性评估） |
+| 定位精度 | 同时给 `range`（整元素）与 `selectionRange`（仅标签名） | 只给 `range` 时点击节点会跳到 `<` 处；VSCode 按 `selectionRange` 定位，必须精确到标签名 `[start, end)` |
+| 缓存 | 不缓存，每次按当前文本全量重解析 | SVG 通常 KB 级，线性扫描成本可忽略；缓存要处理文档版本、失效、部分编辑，复杂度不划算 |
+| 容错 | 三道防线：`saxes` 的 `error` 事件置标志、`try/catch` 兜底、解析结束栈非空视为失败 → 任一命中返回 `[]` | 让异常抛给宿主会在扩展宿主产生报错；返回空大纲属于优雅降级 |
+| 列偏移 | 实测确定：`opentagstart` 时 `column` 停在标签名后一位，取 `[column-1-name.length, column-1)` | 直觉写法 `column - name.length` 整体偏一位；读文档猜不出来，只能实测 |
+| 命名 | 有 id → `标签名#id`，无 id → 标签名；`detail` 置空 | `detail` 若再填 id 会重复显示（`rect#start  id: start`） |
+| 激活 | 同时用 `onLanguage:*` 与 `workspaceContains` | 纯 `workspaceContains` 覆盖不了"单文件打开"场景 |
+
+除 4 个单测场景外，另写一次性校验脚本对 `examples/demo.svg` 全部 8 个节点逐一取 `selectionRange` 切片与标签名比对（8/8 一致），并实测 LF / CRLF / BOM / 命名空间前缀（`s:rect`）四种输入定位均精确。
+
+### 5. 与智能体协作的经验（分工 B）
+
+我与 Agent 的协作主要在三个方面：判断哪些活交给它、怎么验证它给的东西是对的、它偏离时怎么拉回来。下面按实际发生过的几件事说。
+
+**大纲的列偏移公式**
+确定做 Outline 后，需要解决的是点击节点能否精确跳到源码。这依赖 saxes 在 `opentagstart` 事件里给的行列号，Agent 起初给的换算是 `column - tagName.length`。
+我没有直接采用，而是让它先不写实现，写一个临时脚本把 `opentagstart`、`opentag`、`closetag` 三个事件的 line、column、position 都打印出来，对着真实文本看。结果发现：`opentagstart` 时 column 停在标签名后一位，正确公式是 `[column - 1 - name.length, column - 1)`；按直觉写的公式会整体偏一个字符。
+发现后，我要求把边界情况一起测掉：CRLF 换行、带 BOM 的文件、带命名空间前缀的标签（`s:rect`），这三种都准确。最后又让它写校验脚本，把 `demo.svg` 解析出的 8 个节点逐个拿 selectionRange 切源码、和标签名比对，8/8 一致才继续。
+
+**测试失败时先判断是谁错了**
+有一次 `npm test` 挂了，我第一反应是解析器写错了，准备让它改实现。它先停下来算坐标：`rect` 占第 5 到第 8 列，endChar 应该是 9，而测试里写的是 10——是期望值手算错了，代码没错。
+我让它只改期望、不动实现，并约定一条：测试挂了先确认期望值对不对，别为了过测试去改代码。
+
+**让它自查文档、配置和实现是否一致**
+功能做完、截图也拍了之后，我回头看改动，觉得有几处对不上，就让它逐项核对，核对出三处：
+
+- 解析器顶部注释还写着改之前的旧公式，和实际代码不符——改注释；
+- `package.json` 里有一个 `svgOutline.enabled` 配置项，代码里从来没读过，是死配置——删掉；
+- 扩展 README 写着“VSCode 内置 XML 语言服务会提供大纲”，这是错的，内置 XML 只提供着色和折叠——更正为只有装了第三方 XML 扩展才会合并大纲。
+
+这三处都不影响功能，但都是 review 时容易被问到的点。我的判断是：这类“声明、文档与实际行为对不上”的问题，让 Agent 逐项扫比我自己回忆更不容易漏；最后改不改、怎么改由我确认。
+
+**环境问题：它给分析，我来复现**
+现象只有我这边能看到，Agent 只能基于现象做推断。所以实际运行测试、截图、确认恢复由我完成，它负责解释原因、想办法减少手工步骤。
+
+**总结**
+
+- 凡是凭经验给的结论，都要求给证据：打印输出、测试结果、源码行；
+- 第三方库的行为，先写小脚本实测，再写实现；
+- 测试挂了先查期望，再查代码；
+- 它跑命令前后我都会看 `git status`——有一次在根目录跑 `npm install`，把被 git 跟踪的 `node_modules` 改出 238 处改动，最后让它 `git checkout -- node_modules` 还原，并给 `.gitignore` 补上 `out/`；
+- 提交、推送、发 PR 这类动作由我确认后再做，不让它自己决定。
 
 ---
 
