@@ -56,7 +56,7 @@ SvgOutlineParser ──► OutlineNode[]（纯数据，不依赖 vscode）
 
 分工 A 的文件标记（`FileDecorationProvider`）在语义上像 Decorator（保留原文件名并叠加 `[]`），在机制上是 Adapter（把 URI/`FileStat` 转成宿主可消费的 `FileDecoration`，组合由 VSCode 完成）。详见 `doc/README.md`「文件装饰与设计模式」。
 
-### 3. Explorer 文件标记的设计与验收
+### 3. Explorer 文件标记的设计与验收（分工 A）
 
 #### 3.1 注册与调用
 
