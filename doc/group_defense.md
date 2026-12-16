@@ -2,15 +2,24 @@
 
 ## Part 1：VSCode 插件实践
 
-> （待补充：VSCode 插件中使用的设计模式与扩展方法）
+人员 A 负责 SVG 文件标记。打开示例工作区后，Explorer 中的 SVG 文件右侧显示方括号标记 `[]`，文件名和文件内容保持原样。Badge 与人员 B 的 Outline 共用扩展入口。
 
 ### 设计模式与扩展机制
 
-<!-- TODO -->
+**注册与调用。** `package.json` 声明 `onStartupFinished`，使扩展能在打开 SVG 编辑器之前提供标记。VS Code 调用 `activate(context)`，扩展用 `registerFileDecorationProvider` 注册 Badge，并在同一个入口注册 Outline。两个注册返回的注销对象都放入 `context.subscriptions`，由宿主管理其生命周期。
+
+**职责划分。** Explorer 渲染条目时，VS Code 将 URI 和取消令牌传给 `provideFileDecoration`。插件先检查 URI 是否以 `.svg` 结尾，再用 `workspace.fs.stat` 确认条目是文件，满足条件时返回 `FileDecoration('[]', 'SVG file')`。VS Code 把装饰数据附加到现有条目上并负责渲染。装饰只作用于当前文件，父目录不会继承。
+
+**Decorator（装饰器）。** 经典装饰器与被包装组件实现同一接口，装饰器持有组件并在委托调用时附加行为。这里同样在保留原有文件标签的基础上增加显示信息。具体组合由宿主完成，宿主持有 provider 并请求装饰数据，再把标签和 Badge 一起渲染。
+
+**Adapter（适配器）。** `FileDecorationProvider` 是 VS Code 要求的目标接口。`SvgFileDecorationProvider` 接收宿主的 URI，把后缀和文件类型检查的结果转换为宿主能消费的 `FileDecoration`。经典对象适配器通常还会持有一个接口不同的既有对象并转发调用。本实现直接调用 VS Code 的文件系统 API，在 provider 内完成判断和转换。
 
 ### 与智能体协作的经验
 
-<!-- TODO -->
+- 核对注册方式时，对照 VS Code 的 API，把任务初稿里的 `contributes` 注册设想落实为 `activate()` 中的 API 注册，并检查了打开 SVG 前就能看到标记的场景。
+- 审查文件筛选逻辑时，看出只判断后缀会把 `folder.svg` 目录一起标记。因此补上文件类型判断，使用两个 SVG、一个文本文件和一个同后缀目录做对照，并用扩展宿主测试核对文件内容前后的字节。
+- 联合验收时，在同一个开发宿主先检查 Explorer，再打开 `demo.svg`，点击 Outline 的 `rect#start`，确认定位到源码第 4 行。[Badge 截图](../vscode-extension/screenshots/svg-badge.png) · [同屏截图](../vscode-extension/screenshots/badge-and-outline.png) · [启动与测试步骤](../vscode-extension/README.md)
+
 
 ---
 
