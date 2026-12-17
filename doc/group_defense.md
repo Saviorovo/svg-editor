@@ -2,6 +2,8 @@
 
 ## Part 1：VSCode 插件实践
 
+> 本部分由分工 A（Explorer 文件标记）与分工 B（Outline 大纲）共同完成，两者共用一个扩展工程、一个 `src/extension.ts` 入口。下文第 1、2、4、5 节为分工 B 的分析，第 3 节由分工 A 补充。
+
 ### 1. 扩展方法：声明 → 注册 → 回调
 
 VSCode 扩展的模型不是"在 VSCode 里跑一段程序"，而是**向宿主注册提供者，由宿主在需要时回调**：
@@ -103,6 +105,7 @@ Explorer 渲染条目时，宿主向 `provideFileDecoration` 传入 URI 和取�
 **测试失败时先判断是谁错了**
 有一次 `npm test` 挂了，我第一反应是解析器写错了，准备让它改实现。它先停下来算坐标：`rect` 占第 5 到第 8 列，endChar 应该是 9，而测试里写的是 10——是期望值手算错了，代码没错。
 我让它只改期望、不动实现，并约定一条：测试挂了先确认期望值对不对，别为了过测试去改代码。
+
 
 **让它自查文档、配置和实现是否一致**
 功能做完、截图也拍了之后，我回头看改动，觉得有几处对不上，就让它逐项核对，核对出三处：
@@ -368,16 +371,72 @@ starPlugin.activate(ctx);
 
 ## Part 3：DSH 插件
 
-> （待补充：DSH 插件的需求说明和演示）
+插件仓库：`https://github.com/SchwarzDY/dsh-standup`（已含预编译 `lib/` 产物，可通过 DSH 插件页或 `dsh plugin --profile web add github:SchwarzDY/dsh-standup` 直接安装，兼容 DSH `0.2.x` 与 `0.3.0-rc.3`）。
 
 ### 需求说明
 
-<!-- TODO -->
+#### 1. 选题与目标
+
+隔天回到项目、切换仓库或接手队友进度时，工作上下文分散在 Git 提交、未提交改动、代码 `TODO`/`FIXME` 与历史对话中。`dsh-standup`（每日开工简报插件）在一屏内回答**“上次做到哪了、还有什么未解阻塞、现在先接什么”**，重点面向接续工作，而非堆砌日志。
+
+#### 2. 核心功能与设计约束
+
+| 维度 | 实现要点 |
+| --- | --- |
+| **双入口触发** | 斜杠命令 `/standup`（`@deepseek-ai/dsh-commands`，直接运行、不污染模型上下文、不自动弹窗打扰）+ Agent 工具 `generate_standup`（`@deepseek-ai/dsh-tools`，自然语言触发并渲染富文本，兼容 Web / Desktop / Headless） |
+| **多源采集与多粒度** | 基于 `agent.session.header.cwd` 并行采集 Git 提交、未提交文件、`TODO`/`FIXME`（含行号）及 `ctx.get('sessionQuery')` 历史会话；默认回溯 3 天生成**开工简报**，`--days 1` 为**开发日报**，`--days 7` 为**开发周报**（支持 1~30 天） |
+| **模型摘要与审慎降级** | 有提交且 Agent 已选定模型时，经 `ctx.llm.stream()` 生成中文摘要；非 Git 目录、0 提交空仓库、无会话或模型超时/报错时自动降级为本地证据简报，不编造进展 |
+| **阻塞新鲜度与可追溯** | 区分 `[仍需处理]`（现存 `FIXME`）、`[待确认]`（近期工具失败）与 `[可能已过期]`（超 24 小时或后续提交已改相关文件）；每条结论附 Commit、文件路径/行号或会话序号（`sessionId#seq`） |
+| **导出能力** | `--copy` 复制剪贴板（Windows 走 UTF-8 PowerShell `Set-Clipboard` 防中文乱码）；`--save [path]` 导出 `.md` 文件（默认 `standup-YYYY-MM-DD.md`） |
+
+#### 3. 架构与分工
+
+基于 DSH 官方 **Cordis** 插件架构（`package.json` `dsh.bundle.patch` → `cordis.patch.yml` → ESM `apply(ctx)`），按数据流 `C → D → E` 拆分为三个低耦合模块：
+
+- **人员 C（`src/collector/`）**：Git 只读采集与 `sessionQuery` 会话事件投影
+- **人员 D（`src/generator/`）**：提交分类、阻塞新鲜度判定、`TODO` 计划提取与模型流摘要/降级
+- **人员 E（`src/presentation/`、`docs/`、`test/`）**：`/standup` 命令与 `generate_standup` 工具注册、会话工作区解析、排版与导出、集成测试与开源发布
+
+---
 
 ### 演示
 
-<!-- TODO -->
+演示在 Windows 本机 DSH 桌面端加载 `github:SchwarzDY/dsh-standup` 完成；演示仓库包含近 4 天的 6 条提交（覆盖 5 类变更）、2 个未提交文件、1 条 `FIXME`、2 条 `TODO` 与一轮真实对话。
+
+1. **命令自动补全与参数提示**：输入 `/standup` 时自动展示全部参数（`--days N`、`--copy`、`--save [path]`、`--demo`）。
+
+   ![/standup 命令参数提示](./dsh-standup/01-command-hint.png)
+
+2. **`/standup` 实机一键生成开工简报**：直接执行不污染对话历史，输出模型摘要、5 大分类完成事项、进行中改动与真实会话线索、带行号下一步及完整原始出处。
+
+   ![/standup 实机输出上半部分](./dsh-standup/02-standup-top.png)
+
+   ![/standup 实机输出下半部分](./dsh-standup/03-standup-bottom.png)
+
+3. **自然语言触发 `generate_standup` 富文本日报**：直接向 Agent 提问，自动按 `days: 1` 生成今日“开发日报”并以富文本 Markdown 展示。
+
+   ![自然语言调用 generate_standup 生成日报](./dsh-standup/04-nl-daily.png)
+
+4. **过期阻塞识别（`/standup --demo stale`）**：检测到历史报错文件已被后续提交修改时，审慎标为 `[可能已过期]` 并提示复验，与 `[仍需处理]` 明确区分。
+
+   ![过期阻塞识别演示](./dsh-standup/05-demo-stale.png)
+
+**验证结果**：`npm run check`（类型检查 + 编译 + 单元/集成测试）**23/23 全部通过**，并在真实 `@deepseek-ai/dsh@0.3.0-rc.3` 运行时与本机桌面端完成端到端实机验证。
+
+---
 
 ### 与智能体协作的经验
 
-<!-- TODO -->
+1. **先核对真实宿主源码，避免架构幻觉**
+   任务说明沿用了类似 VS Code 扩展的 `contributes` / `activate` 描述，若直接交给 AI 生成将无法被 DSH 加载。拉取 `dsh-find-plugin`、`dsh-mnemon` 与官方包核对后，及时纠正为 DSH 真实的 Cordis 架构（`dsh.bundle.patch`、`cordis.patch.yml`、`apply(ctx)`）。
+
+2. **用锁定版本的 `.d.ts` 约束跨服务接口，不靠 AI 猜测字段**
+   - **工作区与会话**：初版猜测工作区在 `agent.cwd`、采集层返回空会话；对照 `@deepseek-ai/dsh-agent`、`dsh-session`、`dsh-session-query` 声明后，改用 `agent.session.header.cwd`，按 `header.cwd` 筛选非 `subagent` 会话并通过 `callId` 关联失败工具调用。
+   - **模型流终止状态**：初版把模型调用当成一次性返回字符串；对照 `@deepseek-ai/dsh-llm` 后改为读取 `agent.model.current()` 并消费 `ctx.llm.stream()`，仅在 `finish.reason.kind === 'stop'` 且文本非空时采纳摘要，并放宽至 `1024` token / `15s` 超时以兼容推理模型。
+
+3. **靠真实环境与边界用例抓出 Mock 测不出的坑**
+   - **依赖与直装**：DSH prerelease 版本在 semver 下不跨小版本匹配，需显式覆盖 `0.2.x` 与 `0.3.x`；同时将 `lib/` 随仓库提交，解决 `dsh plugin add github:...` 缺少编译产物的问题。
+   - **平台与边界**：Windows 下 `clip.exe` 会把 UTF-8 中文变成乱码，改为 PowerShell `Set-Clipboard` 显式指定 UTF-8；修复 0 commit 空仓库因 `git log` 报错跳过 `git status`/`TODO` 采集以及中文文件名被八进制转义的问题。
+   - **真实生命周期**：在真实 Cordis + `CommandRuntime` 中做卸载测试时，补齐 `ctx.effect()` 清理绑定，确保插件停用或热重载时不残留旧命令。
+
+完整 5 条核查记录见插件仓库 `docs/ai-review-log.md`。
